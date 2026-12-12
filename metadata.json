@@ -1,0 +1,5 @@
+{
+  "name": "testStuff",
+  "description": "Testing! - Whatever entries viewer and creator with Tastypie-compatible JSON/XML API",
+  "requestFramePermissions": []
+}

@@ -1,7 +1,8 @@
-.Python
-env
-bin
-lib
-include
+node_modules/
+.next/
+out/
+build/
 .DS_Store
-.pyc
+*.pyc
+.env
+.env.local
