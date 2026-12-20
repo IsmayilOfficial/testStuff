@@ -1,70 +1,57 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { createWhatever, listWhatever, type WhateverItem } from '@/lib/store';
+import { createNote, listAllNotes } from '@/lib/vault-store';
+import type { Note } from '@/lib/types';
+import { escapeXml } from '@/lib/utils';
 
-function escapeXml(value: string): string {
-  return value
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&apos;');
-}
+export const dynamic = 'force-dynamic';
 
-function serializeObject(item: WhateverItem) {
+function serializeObject(item: Note) {
   return {
     body: item.body,
-    created_at: item.created_at,
+    created_at: item.createdAt,
     id: item.id,
     resource_uri: `/api/whatever/${item.id}/`,
     title: item.title,
   };
 }
 
-function filterItems(items: WhateverItem[], searchParams: URLSearchParams): WhateverItem[] {
+function filterItems(items: Note[], searchParams: URLSearchParams): Note[] {
   let result = items;
 
   const exact = searchParams.get('title') ?? searchParams.get('title__exact');
-  if (exact !== null) {
-    result = result.filter((item) => item.title === exact);
-  }
+  if (exact !== null) result = result.filter((i) => i.title === exact);
 
   const iexact = searchParams.get('title__iexact');
   if (iexact !== null) {
     const lower = iexact.toLowerCase();
-    result = result.filter((item) => item.title.toLowerCase() === lower);
+    result = result.filter((i) => i.title.toLowerCase() === lower);
   }
 
   const contains = searchParams.get('title__contains');
-  if (contains !== null) {
-    result = result.filter((item) => item.title.includes(contains));
-  }
+  if (contains !== null) result = result.filter((i) => i.title.includes(contains));
 
   const icontains = searchParams.get('title__icontains');
   if (icontains !== null) {
     const lower = icontains.toLowerCase();
-    result = result.filter((item) => item.title.toLowerCase().includes(lower));
+    result = result.filter((i) => i.title.toLowerCase().includes(lower));
   }
 
   const startswith = searchParams.get('title__startswith');
-  if (startswith !== null) {
-    result = result.filter((item) => item.title.startsWith(startswith));
-  }
+  if (startswith !== null) result = result.filter((i) => i.title.startsWith(startswith));
 
   const istartswith = searchParams.get('title__istartswith');
   if (istartswith !== null) {
     const lower = istartswith.toLowerCase();
-    result = result.filter((item) => item.title.toLowerCase().startsWith(lower));
+    result = result.filter((i) => i.title.toLowerCase().startsWith(lower));
   }
 
   const endswith = searchParams.get('title__endswith');
-  if (endswith !== null) {
-    result = result.filter((item) => item.title.endsWith(endswith));
-  }
+  if (endswith !== null) result = result.filter((i) => i.title.endsWith(endswith));
 
   const iendswith = searchParams.get('title__iendswith');
   if (iendswith !== null) {
     const lower = iendswith.toLowerCase();
-    result = result.filter((item) => item.title.toLowerCase().endsWith(lower));
+    result = result.filter((i) => i.title.toLowerCase().endsWith(lower));
   }
 
   return result;
@@ -72,7 +59,10 @@ function filterItems(items: WhateverItem[], searchParams: URLSearchParams): What
 
 export async function GET(request: NextRequest) {
   const { searchParams } = request.nextUrl;
-  const filtered = filterItems(listWhatever(), searchParams);
+  const filtered = filterItems(
+    listAllNotes().sort((a, b) => a.id - b.id),
+    searchParams
+  );
 
   const rawLimit = Number(searchParams.get('limit') ?? 20);
   const rawOffset = Number(searchParams.get('offset') ?? 0);
@@ -115,13 +105,7 @@ export async function GET(request: NextRequest) {
   }
 
   return NextResponse.json({
-    meta: {
-      limit,
-      next,
-      offset,
-      previous,
-      total_count: totalCount,
-    },
+    meta: { limit, next, offset, previous, total_count: totalCount },
     objects: pageItems,
   });
 }
@@ -132,14 +116,14 @@ export async function POST(request: NextRequest) {
     const title = typeof payload?.title === 'string' ? payload.title.trim() : '';
     const body = typeof payload?.body === 'string' ? payload.body.trim() : '';
 
-    if (!title || !body) {
+    if (!title || !body || title.length > 200) {
       return NextResponse.json(
-        { error: 'Both title and body are required.' },
+        { error: 'Valid title (<=200 chars) and body are required.' },
         { status: 400 }
       );
     }
 
-    const created = createWhatever(title, body);
+    const created = createNote({ title, body, type: 'note' });
     return NextResponse.json(serializeObject(created), { status: 201 });
   } catch {
     return NextResponse.json({ error: 'Invalid JSON body.' }, { status: 400 });

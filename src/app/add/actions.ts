@@ -2,7 +2,7 @@
 
 import { revalidatePath } from 'next/cache';
 import { redirect } from 'next/navigation';
-import { createWhatever } from '@/lib/store';
+import { createNote } from '@/lib/vault-store';
 
 export interface AddFormState {
   error?: string;
@@ -18,8 +18,11 @@ export async function createWhateverAction(
   if (!title || !body) {
     return { error: 'Both title and body are required.' };
   }
+  if (title.length > 200) {
+    return { error: 'Title must be 200 characters or fewer.' };
+  }
 
-  createWhatever(title, body);
+  createNote({ title, body, type: 'note' });
   revalidatePath('/');
   redirect('/');
 }

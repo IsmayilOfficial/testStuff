@@ -1,14 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getWhateverById } from '@/lib/store';
+import { getNoteById } from '@/lib/vault-store';
+import { escapeXml } from '@/lib/utils';
 
-function escapeXml(value: string): string {
-  return value
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&apos;');
-}
+export const dynamic = 'force-dynamic';
 
 export async function GET(
   request: NextRequest,
@@ -16,7 +10,7 @@ export async function GET(
 ) {
   const { id } = await context.params;
   const numericId = Number(id);
-  const item = Number.isInteger(numericId) ? getWhateverById(numericId) : undefined;
+  const item = Number.isInteger(numericId) ? getNoteById(numericId) : undefined;
 
   if (!item) {
     return NextResponse.json({ error: 'Not found' }, { status: 404 });
@@ -24,7 +18,7 @@ export async function GET(
 
   const serialized = {
     body: item.body,
-    created_at: item.created_at,
+    created_at: item.createdAt,
     id: item.id,
     resource_uri: `/api/whatever/${item.id}/`,
     title: item.title,

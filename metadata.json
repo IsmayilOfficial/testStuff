@@ -1,5 +1,8 @@
 {
   "name": "testStuff",
-  "description": "Testing! - Whatever entries viewer and creator with Tastypie-compatible JSON/XML API",
-  "requestFramePermissions": []
+  "description": "IDEA VAULT — Your ideas deserve a future. Personal knowledge management, idea studio, project execution, and AI-grounded workspace evolved from testStuff.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
 }
