@@ -63,3 +63,35 @@ export function truncateText(text: string, maxLength: number): string {
   if (text.length <= maxLength) return text;
   return text.slice(0, maxLength).trimEnd() + '…';
 }
+
+export function extractWikiLinkRefs(text: string): string[] {
+  const refs: string[] = [];
+  const seen = new Set<string>();
+  const regex = /\[\[([^\]\r\n]{1,120})\]\]/g;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(text)) !== null) {
+    const raw = match[1].trim();
+    if (!raw) continue;
+    const key = raw.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      refs.push(raw);
+    }
+  }
+  return refs;
+}
+
+export function resolveNoteRef<T extends { id: number; title: string }>(
+  ref: string,
+  notes: T[]
+): T | undefined {
+  const trimmed = ref.trim();
+  const idMatch = trimmed.match(/^#?(\d+)$/);
+  if (idMatch) {
+    const id = Number(idMatch[1]);
+    return notes.find((n) => n.id === id);
+  }
+  const lower = trimmed.toLowerCase();
+  return notes.find((n) => n.title.toLowerCase() === lower);
+}
+

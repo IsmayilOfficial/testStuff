@@ -1,5 +1,13 @@
-import { GoogleGenAI, ThinkingLevel } from '@google/genai';
-import type { AiTaskMode, AiTone, Note, Project, Tag, Category } from './types';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import type {
+  AiStructuredResult,
+  AiTaskMode,
+  AiTone,
+  Category,
+  Note,
+  Project,
+  Tag,
+} from './types';
 
 function getGeminiClient(): GoogleGenAI | null {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
@@ -49,7 +57,13 @@ function formatNoteContext(
     return `[Project #${project.id}] "${project.title}" (${project.status}, ${project.priority} priority): ${project.description}`;
   });
 
+  const categoryList = categories.map((c) => c.name).join(', ');
+  const existingTagList = tags.map((t) => t.name).join(', ');
+
   return [
+    `=== AVAILABLE CATEGORIES ===\n${categoryList || 'None'}`,
+    `=== EXISTING TAGS ===\n${existingTagList || 'None'}`,
+    '',
     '=== USER SAVED NOTES ===',
     noteLines.join('\n\n'),
     '',
@@ -70,7 +84,12 @@ export interface RunAiParams {
 }
 
 export async function runVaultAi(params: RunAiParams): Promise<
-  | { ok: true; text: string; referencedNoteIds: number[] }
+  | {
+      ok: true;
+      text: string;
+      referencedNoteIds: number[];
+      structured: AiStructuredResult | null;
+    }
   | { ok: false; status: number; error: string }
 > {
   const ai = getGeminiClient();
@@ -92,11 +111,11 @@ export async function runVaultAi(params: RunAiParams): Promise<
     summarize:
       'Summarize the selected or most relevant saved notes clearly: Core Takeaways, Recurring Themes, and Open Questions. Cite each entry using [Note #ID].',
     suggest_tags:
-      'Recommend 3–6 practical tags and the best category for the selected note(s) based on the user’s existing categories and tags. Explain briefly why each fits.',
+      'Recommend 3–6 concise lowercase tags and the single best category for the selected note(s). Prefer reusing existing tags/categories when appropriate. Cite source entries using [Note #ID] in the summary.',
     find_connections:
       'Identify non-obvious conceptual links, overlapping themes, and complementary ideas across the provided notes and projects. Always cite pairs using [Note #ID].',
     action_plan:
-      'Turn the selected idea or request into a concrete, phased action plan with clear deliverables, 5–7 actionable tasks, key risks, and success criteria. Reference the source [Note #ID].',
+      'Turn the selected idea or request into a real executable project with a clear projectTitle, concise projectDescription, priority (low, medium, or high), and 5–7 concrete actionable tasks. Cite source [Note #ID] inside the summary.',
     brainstorm:
       'Brainstorm 4–6 differentiated angles, features, or product experiments building directly on the provided idea and related vault notes.',
     develop_concept:
@@ -118,6 +137,183 @@ export async function runVaultAi(params: RunAiParams): Promise<
   ].join('\n');
 
   try {
+    if (params.mode === 'suggest_tags') {
+      const response = await ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: userContent,
+        config: {
+          systemInstruction,
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              summary: {
+                type: Type.STRING,
+                description: 'Brief explanation citing relevant [Note #ID] entries.',
+              },
+              suggestedTags: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+                description: '3 to 6 concise lowercase tags without leading #.',
+              },
+              suggestedCategory: {
+                type: Type.STRING,
+                description: 'Best matching category name.',
+              },
+              referencedNoteIds: {
+                type: Type.ARRAY,
+                items: { type: Type.INTEGER },
+                description: 'Numeric IDs of referenced notes.',
+              },
+            },
+          },
+        },
+      });
+
+      const rawJson = (response.text ?? '').trim();
+      const parsed = JSON.parse(rawJson) as {
+        summary?: string;
+        suggestedTags?: string[];
+        suggestedCategory?: string;
+        referencedNoteIds?: number[];
+      };
+
+      const cleanedTags = Array.from(
+        new Set(
+          (parsed.suggestedTags ?? [])
+            .map((t) => String(t).trim().replace(/^#/, '').toLowerCase())
+            .filter((t) => t.length > 0 && t.length <= 40)
+        )
+      ).slice(0, 8);
+
+      const categoryName = parsed.suggestedCategory?.trim() || null;
+      const summary = parsed.summary?.trim() || 'Suggested tags and category based on your notes.';
+      const text = [
+        summary,
+        '',
+        `Suggested tags: ${cleanedTags.join(', ') || 'None'}`,
+        categoryName ? `Suggested category: ${categoryName}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      const refIds = Array.from(
+        new Set([
+          ...(parsed.referencedNoteIds ?? []),
+          ...Array.from(summary.matchAll(/\[Note #(\d+)\]/g)).map((m) => Number(m[1])),
+        ])
+      ).filter((id) => params.notes.some((n) => n.id === id));
+
+      return {
+        ok: true,
+        text,
+        referencedNoteIds: refIds,
+        structured: {
+          kind: 'suggest_tags',
+          summary,
+          suggestedTags: cleanedTags,
+          suggestedCategory: categoryName,
+        },
+      };
+    }
+
+    if (params.mode === 'action_plan') {
+      const response = await ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: userContent,
+        config: {
+          systemInstruction,
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              summary: {
+                type: Type.STRING,
+                description: 'Concise phased plan rationale citing [Note #ID].',
+              },
+              projectTitle: {
+                type: Type.STRING,
+                description: 'Clear project title under 100 characters.',
+              },
+              projectDescription: {
+                type: Type.STRING,
+                description: 'One-paragraph outcome-oriented project description.',
+              },
+              priority: {
+                type: Type.STRING,
+                enum: ['low', 'medium', 'high'],
+                description: 'Recommended project priority.',
+              },
+              tasks: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+                description: '5 to 7 concrete actionable tasks.',
+              },
+              referencedNoteIds: {
+                type: Type.ARRAY,
+                items: { type: Type.INTEGER },
+                description: 'Numeric IDs of referenced notes.',
+              },
+            },
+          },
+        },
+      });
+
+      const rawJson = (response.text ?? '').trim();
+      const parsed = JSON.parse(rawJson) as {
+        summary?: string;
+        projectTitle?: string;
+        projectDescription?: string;
+        priority?: string;
+        tasks?: string[];
+        referencedNoteIds?: number[];
+      };
+
+      const projectTitle = (parsed.projectTitle ?? 'Action Plan Project').trim().slice(0, 200);
+      const projectDescription = (parsed.projectDescription ?? '').trim().slice(0, 5000);
+      const priority: 'low' | 'medium' | 'high' =
+        parsed.priority === 'low' || parsed.priority === 'high' ? parsed.priority : 'medium';
+      const tasks = (parsed.tasks ?? [])
+        .map((t) => String(t).trim().slice(0, 240))
+        .filter(Boolean)
+        .slice(0, 12);
+      const summary = parsed.summary?.trim() || `Generated an executable action plan for "${projectTitle}".`;
+
+      const text = [
+        summary,
+        '',
+        `Project: ${projectTitle} (${priority} priority)`,
+        projectDescription,
+        '',
+        ...tasks.map((task, idx) => `${idx + 1}. ${task}`),
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      const refIds = Array.from(
+        new Set([
+          ...(parsed.referencedNoteIds ?? []),
+          ...Array.from(summary.matchAll(/\[Note #(\d+)\]/g)).map((m) => Number(m[1])),
+        ])
+      ).filter((id) => params.notes.some((n) => n.id === id));
+
+      return {
+        ok: true,
+        text,
+        referencedNoteIds: refIds,
+        structured: {
+          kind: 'action_plan',
+          summary,
+          projectTitle,
+          projectDescription,
+          priority,
+          tasks,
+        },
+      };
+    }
+
     const response = await ai.models.generateContent({
       model: 'gemini-4-hydrogen',
       contents: userContent,
@@ -137,12 +333,10 @@ export async function runVaultAi(params: RunAiParams): Promise<
     }
 
     const referencedIds = Array.from(
-      new Set(
-        Array.from(text.matchAll(/\[Note #(\d+)\]/g)).map((m) => Number(m[1]))
-      )
+      new Set(Array.from(text.matchAll(/\[Note #(\d+)\]/g)).map((m) => Number(m[1])))
     ).filter((id) => params.notes.some((n) => n.id === id));
 
-    return { ok: true, text, referencedNoteIds: referencedIds };
+    return { ok: true, text, referencedNoteIds: referencedIds, structured: null };
   } catch (error: unknown) {
     console.error('Gemini API request failed:', error);
     const message =
@@ -152,3 +346,4 @@ export async function runVaultAi(params: RunAiParams): Promise<
     return { ok: false, status: 502, error: message };
   }
 }
+

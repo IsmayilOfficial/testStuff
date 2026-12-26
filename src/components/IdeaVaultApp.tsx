@@ -19,7 +19,9 @@ import {
 import type {
   AiTaskMode,
   AiTone,
+  BulkNoteAction,
   IdeaEvaluation,
+  ImportSummary,
   Note,
   NoteType,
   PrivacyMode,
@@ -467,6 +469,175 @@ export function IdeaVaultApp({ initialSnapshot }: IdeaVaultAppProps) {
     }
   };
 
+  const handleBulkAction = async (payload: {
+    noteIds: number[];
+    action: BulkNoteAction;
+    tagNames?: string[];
+    categoryId?: number | null;
+    collectionId?: number | null;
+  }): Promise<boolean> => {
+    try {
+      const res = await fetch('/api/notes/bulk', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showToast(data.error ?? 'Bulk update failed.', 'err');
+        return false;
+      }
+      setSnapshot(data.snapshot);
+      const count = data.affected ?? payload.noteIds.length;
+      showToast(`Updated ${count} note${count === 1 ? '' : 's'}.`);
+      return true;
+    } catch {
+      showToast('Network error running bulk update.', 'err');
+      return false;
+    }
+  };
+
+  const handleApplyAiTags = async (payload: {
+    noteIds: number[];
+    tagNames: string[];
+    categoryName: string | null;
+  }): Promise<boolean> => {
+    try {
+      let latestSnapshot = snapshot;
+
+      if (payload.tagNames.length > 0) {
+        const res = await fetch('/api/notes/bulk', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            noteIds: payload.noteIds,
+            action: 'add_tags',
+            tagNames: payload.tagNames,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          showToast(data.error ?? 'Failed to apply AI tags.', 'err');
+          return false;
+        }
+        latestSnapshot = data.snapshot;
+      }
+
+      if (payload.categoryName) {
+        const lower = payload.categoryName.trim().toLowerCase();
+        let category = latestSnapshot.categories.find((c) => c.name.toLowerCase() === lower);
+
+        if (!category) {
+          const catRes = await fetch('/api/categories', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              name: payload.categoryName.trim(),
+              description: 'Created from AI suggestion',
+              color: '#5B9BF8',
+            }),
+          });
+          const catData = await catRes.json();
+          if (catRes.ok && catData.category) {
+            category = catData.category;
+            latestSnapshot = catData.snapshot;
+          }
+        }
+
+        if (category) {
+          const catBulkRes = await fetch('/api/notes/bulk', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              noteIds: payload.noteIds,
+              action: 'set_category',
+              categoryId: category.id,
+            }),
+          });
+          const catBulkData = await catBulkRes.json();
+          if (!catBulkRes.ok) {
+            showToast(catBulkData.error ?? 'Tags added, but setting category failed.', 'err');
+            setSnapshot(latestSnapshot);
+            return false;
+          }
+          latestSnapshot = catBulkData.snapshot;
+        }
+      }
+
+      setSnapshot(latestSnapshot);
+      showToast(
+        `Applied AI suggestions to ${payload.noteIds.length} note${payload.noteIds.length === 1 ? '' : 's'}.`
+      );
+      return true;
+    } catch {
+      showToast('Network error applying AI suggestions.', 'err');
+      return false;
+    }
+  };
+
+  const handleCreateProjectFromAi = async (payload: {
+    title: string;
+    description: string;
+    priority: ProjectPriority;
+    tasks: string[];
+    sourceNoteId: number | null;
+  }): Promise<boolean> => {
+    try {
+      const res = await fetch('/api/projects', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: payload.title,
+          description: payload.description,
+          status: 'planning',
+          priority: payload.priority,
+          sourceNoteId: payload.sourceNoteId,
+          initialTasks: payload.tasks,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showToast(data.error ?? 'Failed to create project from AI plan.', 'err');
+        return false;
+      }
+      setSnapshot(data.snapshot);
+      setFocusedProjectId(data.project.id);
+      setSection('projects');
+      showToast(`Created project "${data.project.title}" with ${payload.tasks.length} tasks.`);
+      return true;
+    } catch {
+      showToast('Network error creating project.', 'err');
+      return false;
+    }
+  };
+
+  const handleImportBackup = async (
+    mode: 'merge' | 'replace',
+    data: unknown
+  ): Promise<ImportSummary | null> => {
+    try {
+      const res = await fetch('/api/import', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode, data }),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        showToast(json.error ?? 'Backup import failed.', 'err');
+        return null;
+      }
+      setSnapshot(json.snapshot);
+      const summary = json.summary as ImportSummary;
+      showToast(
+        `${summary.mode === 'replace' ? 'Restored' : 'Merged'} ${summary.notesImported} notes.`
+      );
+      return summary;
+    } catch {
+      showToast('Network error importing backup.', 'err');
+      return null;
+    }
+  };
+
   const openNoteById = (id: number) => {
     const found = snapshot.notes.find((n) => n.id === id);
     if (found) setEditingNote(found);
@@ -694,6 +865,7 @@ export function IdeaVaultApp({ initialSnapshot }: IdeaVaultAppProps) {
               onToggleArchive={async (note) => {
                 await handleUpdateNote(note.id, { isArchived: !note.isArchived });
               }}
+              onBulkAction={handleBulkAction}
             />
           ) : null}
 
@@ -753,11 +925,17 @@ export function IdeaVaultApp({ initialSnapshot }: IdeaVaultAppProps) {
                 await handleCreateNote({ title, body, type: 'note' });
               }}
               onRefreshSnapshot={setSnapshot}
+              onApplyAiTags={handleApplyAiTags}
+              onCreateProjectFromAi={handleCreateProjectFromAi}
             />
           ) : null}
 
           {section === 'settings' ? (
-            <SettingsView snapshot={snapshot} onSaveSettings={handleSaveSettings} />
+            <SettingsView
+              snapshot={snapshot}
+              onSaveSettings={handleSaveSettings}
+              onImportBackup={handleImportBackup}
+            />
           ) : null}
         </main>
       </div>
@@ -775,6 +953,7 @@ export function IdeaVaultApp({ initialSnapshot }: IdeaVaultAppProps) {
 
       <NoteEditorModal
         note={editingNote}
+        allNotes={snapshot.notes}
         categories={snapshot.categories}
         collections={snapshot.collections}
         tags={snapshot.tags}
@@ -783,6 +962,7 @@ export function IdeaVaultApp({ initialSnapshot }: IdeaVaultAppProps) {
         onDelete={handleDeleteNote}
         onConvertToProject={handleConvertNoteToProject}
         onSendToAi={(note) => sendToAi(note, 'summarize')}
+        onOpenNoteById={openNoteById}
       />
 
       <SearchPalette

@@ -1,8 +1,21 @@
 'use client';
 
 import { useState, useMemo } from 'react';
-import { Sparkles, Send, BookmarkPlus, AlertCircle } from 'lucide-react';
-import type { AiTaskMode, VaultSnapshot } from '@/lib/types';
+import {
+  Sparkles,
+  Send,
+  BookmarkPlus,
+  AlertCircle,
+  Check,
+  FolderKanban,
+  Tag as TagIcon,
+} from 'lucide-react';
+import type {
+  AiStructuredResult,
+  AiTaskMode,
+  ProjectPriority,
+  VaultSnapshot,
+} from '@/lib/types';
 
 interface AssistantMessage {
   id: string;
@@ -10,6 +23,20 @@ interface AssistantMessage {
   mode?: AiTaskMode;
   text: string;
   referencedNoteIds?: number[];
+  structured?: AiStructuredResult | null;
+  contextNoteIds?: number[];
+  applied?: boolean;
+}
+
+interface TagDraft {
+  tags: string[];
+  applyCategory: boolean;
+}
+
+interface PlanDraft {
+  title: string;
+  priority: ProjectPriority;
+  tasks: string[];
 }
 
 interface AssistantViewProps {
@@ -20,6 +47,18 @@ interface AssistantViewProps {
   onOpenNoteById: (id: number) => void;
   onSaveAsNote: (title: string, body: string) => Promise<void>;
   onRefreshSnapshot: (snapshot: VaultSnapshot) => void;
+  onApplyAiTags: (payload: {
+    noteIds: number[];
+    tagNames: string[];
+    categoryName: string | null;
+  }) => Promise<boolean>;
+  onCreateProjectFromAi: (payload: {
+    title: string;
+    description: string;
+    priority: ProjectPriority;
+    tasks: string[];
+    sourceNoteId: number | null;
+  }) => Promise<boolean>;
 }
 
 const MODES: { id: AiTaskMode; label: string; description: string }[] = [
@@ -40,12 +79,17 @@ export function AssistantView({
   onOpenNoteById,
   onSaveAsNote,
   onRefreshSnapshot,
+  onApplyAiTags,
+  onCreateProjectFromAi,
 }: AssistantViewProps) {
   const [mode, setMode] = useState<AiTaskMode>(initialMode);
   const [selectedNoteIds, setSelectedNoteIds] = useState<number[]>(initialNoteIds);
   const [prompt, setPrompt] = useState(initialPrompt);
   const [messages, setMessages] = useState<AssistantMessage[]>([]);
   const [loading, setLoading] = useState(false);
+  const [applyingId, setApplyingId] = useState<string | null>(null);
+  const [tagDrafts, setTagDrafts] = useState<Record<string, TagDraft>>({});
+  const [planDrafts, setPlanDrafts] = useState<Record<string, PlanDraft>>({});
 
   const activeNotes = useMemo(
     () => snapshot.notes.filter((n) => !n.isArchived),
@@ -63,12 +107,15 @@ export function AssistantView({
     const trimmedPrompt = prompt.trim();
     if (!trimmedPrompt && mode === 'ask') return;
 
+    const currentContextIds = [...selectedNoteIds];
     const modeLabel = MODES.find((m) => m.id === mode)?.label ?? mode;
     const userMsg: AssistantMessage = {
       id: `u-${Date.now()}`,
       role: 'user',
       mode,
-      text: trimmedPrompt || `Run ${modeLabel} on ${selectedNoteIds.length || activeNotes.length} saved notes.`,
+      text:
+        trimmedPrompt ||
+        `Run ${modeLabel} on ${currentContextIds.length || activeNotes.length} saved notes.`,
     };
     setMessages((prev) => [...prev, userMsg]);
     setPrompt('');
@@ -81,7 +128,7 @@ export function AssistantView({
         body: JSON.stringify({
           mode,
           prompt: trimmedPrompt,
-          noteIds: selectedNoteIds.length > 0 ? selectedNoteIds : undefined,
+          noteIds: currentContextIds.length > 0 ? currentContextIds : undefined,
         }),
       });
       const data = await response.json();
@@ -97,14 +144,38 @@ export function AssistantView({
         ]);
       } else {
         if (data.snapshot) onRefreshSnapshot(data.snapshot);
+        const msgId = `a-${Date.now()}`;
+        const structured: AiStructuredResult | null = data.structured ?? null;
+        if (structured?.kind === 'suggest_tags') {
+          setTagDrafts((prev) => ({
+            ...prev,
+            [msgId]: {
+              tags: structured.suggestedTags,
+              applyCategory: Boolean(structured.suggestedCategory),
+            },
+          }));
+        } else if (structured?.kind === 'action_plan') {
+          setPlanDrafts((prev) => ({
+            ...prev,
+            [msgId]: {
+              title: structured.projectTitle,
+              priority: structured.priority,
+              tasks: structured.tasks,
+            },
+          }));
+        }
+
         setMessages((prev) => [
           ...prev,
           {
-            id: `a-${Date.now()}`,
+            id: msgId,
             role: 'assistant',
             mode,
             text: data.text,
             referencedNoteIds: data.referencedNoteIds ?? [],
+            structured,
+            contextNoteIds: currentContextIds,
+            applied: false,
           },
         ]);
       }
@@ -119,6 +190,108 @@ export function AssistantView({
       ]);
     } finally {
       setLoading(false);
+    }
+  };
+
+  const toggleSuggestedTag = (msgId: string, tagName: string) => {
+    setTagDrafts((prev) => {
+      const curr = prev[msgId];
+      if (!curr) return prev;
+      const exists = curr.tags.includes(tagName);
+      return {
+        ...prev,
+        [msgId]: {
+          ...curr,
+          tags: exists ? curr.tags.filter((t) => t !== tagName) : [...curr.tags, tagName],
+        },
+      };
+    });
+  };
+
+  const toggleApplyCategory = (msgId: string) => {
+    setTagDrafts((prev) => {
+      const curr = prev[msgId];
+      if (!curr) return prev;
+      return {
+        ...prev,
+        [msgId]: { ...curr, applyCategory: !curr.applyCategory },
+      };
+    });
+  };
+
+  const handleApplyTags = async (msg: AssistantMessage) => {
+    if (!msg.structured || msg.structured.kind !== 'suggest_tags') return;
+    const draft = tagDrafts[msg.id];
+    if (!draft) return;
+
+    const targetIds =
+      selectedNoteIds.length > 0
+        ? selectedNoteIds
+        : msg.contextNoteIds && msg.contextNoteIds.length > 0
+          ? msg.contextNoteIds
+          : msg.referencedNoteIds ?? [];
+
+    const existingIds = new Set(snapshot.notes.map((n) => n.id));
+    const validTargetIds = targetIds.filter((id) => existingIds.has(id));
+    if (validTargetIds.length === 0) return;
+
+    const categoryName =
+      draft.applyCategory && msg.structured.suggestedCategory
+        ? msg.structured.suggestedCategory
+        : null;
+
+    if (draft.tags.length === 0 && !categoryName) return;
+
+    setApplyingId(msg.id);
+    const ok = await onApplyAiTags({
+      noteIds: validTargetIds,
+      tagNames: draft.tags,
+      categoryName,
+    });
+    setApplyingId(null);
+    if (ok) {
+      setMessages((prev) => prev.map((m) => (m.id === msg.id ? { ...m, applied: true } : m)));
+    }
+  };
+
+  const togglePlanTask = (msgId: string, taskText: string) => {
+    setPlanDrafts((prev) => {
+      const curr = prev[msgId];
+      if (!curr) return prev;
+      const exists = curr.tasks.includes(taskText);
+      return {
+        ...prev,
+        [msgId]: {
+          ...curr,
+          tasks: exists ? curr.tasks.filter((t) => t !== taskText) : [...curr.tasks, taskText],
+        },
+      };
+    });
+  };
+
+  const handleCreateProject = async (msg: AssistantMessage) => {
+    if (!msg.structured || msg.structured.kind !== 'action_plan') return;
+    const draft = planDrafts[msg.id];
+    if (!draft || !draft.title.trim()) return;
+
+    const sourceNoteId =
+      msg.contextNoteIds && msg.contextNoteIds.length === 1
+        ? msg.contextNoteIds[0]
+        : msg.referencedNoteIds && msg.referencedNoteIds.length === 1
+          ? msg.referencedNoteIds[0]
+          : null;
+
+    setApplyingId(msg.id);
+    const ok = await onCreateProjectFromAi({
+      title: draft.title.trim(),
+      description: msg.structured.projectDescription,
+      priority: draft.priority,
+      tasks: draft.tasks,
+      sourceNoteId,
+    });
+    setApplyingId(null);
+    if (ok) {
+      setMessages((prev) => prev.map((m) => (m.id === msg.id ? { ...m, applied: true } : m)));
     }
   };
 
@@ -227,55 +400,249 @@ export function AssistantView({
                   Ask anything about your saved knowledge
                 </p>
                 <p className="text-xs text-[#5C6270] dark:text-[#9CA3B2] max-w-md mx-auto leading-relaxed">
-                  Select notes on the left or leave unselected to analyze all active entries.
-                  Answers cite source entries directly using <code className="font-mono">[Note #ID]</code>.
+                  Select notes on the left or leave unselected to analyze all active entries. Use{' '}
+                  <strong>Suggest Tags</strong> to apply tags directly or{' '}
+                  <strong>Action Plan</strong> to turn ideas into real projects.
                 </p>
               </div>
             ) : (
-              messages.map((msg) => (
-                <div
-                  key={msg.id}
-                  className={`rounded-lg p-4 text-sm leading-relaxed ${
-                    msg.role === 'user'
-                      ? 'bg-[#7C5CFF]/10 dark:bg-[#7C5CFF]/15 text-[#111318] dark:text-[#F4F5F8] ml-8'
-                      : msg.role === 'error'
-                        ? 'bg-red-500/10 border border-red-500/30 text-red-600 dark:text-red-400'
-                        : 'bg-[#F7F7F9] dark:bg-[#0E0F12] border border-[#E4E6EC] dark:border-[#252830] text-[#111318] dark:text-[#F4F5F8]'
-                  }`}
-                >
-                  <div className="whitespace-pre-wrap">{msg.text}</div>
+              messages.map((msg) => {
+                const tagDraft = tagDrafts[msg.id];
+                const planDraft = planDrafts[msg.id];
+                const effectiveTagTargets =
+                  selectedNoteIds.length > 0
+                    ? selectedNoteIds
+                    : msg.contextNoteIds && msg.contextNoteIds.length > 0
+                      ? msg.contextNoteIds
+                      : msg.referencedNoteIds ?? [];
 
-                  {msg.role === 'assistant' ? (
-                    <div className="mt-3 pt-3 border-t border-[#E4E6EC] dark:border-[#252830] flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex flex-wrap items-center gap-2 text-xs">
-                        {(msg.referencedNoteIds ?? []).map((id) => (
-                          <button
-                            key={id}
-                            type="button"
-                            onClick={() => onOpenNoteById(id)}
-                            className="text-[#5B9BF8] hover:underline font-mono"
-                          >
-                            Note #{id}
-                          </button>
-                        ))}
+                return (
+                  <div
+                    key={msg.id}
+                    className={`rounded-lg p-4 text-sm leading-relaxed space-y-3 ${
+                      msg.role === 'user'
+                        ? 'bg-[#7C5CFF]/10 dark:bg-[#7C5CFF]/15 text-[#111318] dark:text-[#F4F5F8] ml-8'
+                        : msg.role === 'error'
+                          ? 'bg-red-500/10 border border-red-500/30 text-red-600 dark:text-red-400'
+                          : 'bg-[#F7F7F9] dark:bg-[#0E0F12] border border-[#E4E6EC] dark:border-[#252830] text-[#111318] dark:text-[#F4F5F8]'
+                    }`}
+                  >
+                    <div className="whitespace-pre-wrap">{msg.text}</div>
+
+                    {/* Actionable Suggested Tags Card */}
+                    {msg.role === 'assistant' &&
+                    msg.structured?.kind === 'suggest_tags' &&
+                    tagDraft ? (
+                      <div className="rounded-lg border border-[#E4E6EC] dark:border-[#252830] bg-white dark:bg-[#15171C] p-3.5 space-y-3">
+                        <div className="flex items-center gap-1.5 text-xs font-semibold text-[#111318] dark:text-[#F4F5F8]">
+                          <TagIcon className="w-3.5 h-3.5 text-[#7C5CFF]" />
+                          Apply Suggestions Directly
+                        </div>
+
+                        {msg.structured.suggestedTags.length > 0 ? (
+                          <div className="flex flex-wrap gap-2">
+                            {msg.structured.suggestedTags.map((tag) => {
+                              const checked = tagDraft.tags.includes(tag);
+                              return (
+                                <label
+                                  key={tag}
+                                  className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs rounded-md border border-[#E4E6EC] dark:border-[#252830] bg-[#F7F7F9] dark:bg-[#0E0F12] cursor-pointer"
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    disabled={msg.applied}
+                                    onChange={() => toggleSuggestedTag(msg.id, tag)}
+                                    className="rounded accent-[#7C5CFF]"
+                                  />
+                                  <span>{tag}</span>
+                                </label>
+                              );
+                            })}
+                          </div>
+                        ) : null}
+
+                        {msg.structured.suggestedCategory ? (
+                          <label className="flex items-center gap-2 text-xs text-[#5C6270] dark:text-[#9CA3B2] cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={tagDraft.applyCategory}
+                              disabled={msg.applied}
+                              onChange={() => toggleApplyCategory(msg.id)}
+                              className="rounded accent-[#7C5CFF]"
+                            />
+                            <span>
+                              Set category to{' '}
+                              <strong className="text-[#111318] dark:text-[#F4F5F8]">
+                                {msg.structured.suggestedCategory}
+                              </strong>
+                            </span>
+                          </label>
+                        ) : null}
+
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#E4E6EC] dark:border-[#252830]">
+                          <span className="text-[11px] text-[#5C6270] dark:text-[#9CA3B2] tabular-nums">
+                            {effectiveTagTargets.length > 0
+                              ? `Target: ${effectiveTagTargets.length} note${effectiveTagTargets.length === 1 ? '' : 's'} (${effectiveTagTargets
+                                  .slice(0, 4)
+                                  .map((id) => `#${id}`)
+                                  .join(', ')}${effectiveTagTargets.length > 4 ? '…' : ''})`
+                              : 'Select target notes on the left to apply'}
+                          </span>
+
+                          {msg.applied ? (
+                            <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-600 dark:text-emerald-400">
+                              <Check className="w-3.5 h-3.5" />
+                              Applied to Vault
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={
+                                applyingId === msg.id ||
+                                effectiveTagTargets.length === 0 ||
+                                (tagDraft.tags.length === 0 && !tagDraft.applyCategory)
+                              }
+                              onClick={() => handleApplyTags(msg)}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg bg-[#7C5CFF] hover:bg-[#6A49F0] text-white disabled:opacity-50 transition-colors whitespace-nowrap"
+                            >
+                              {applyingId === msg.id
+                                ? 'Applying…'
+                                : `Apply to ${effectiveTagTargets.length} Note${effectiveTagTargets.length === 1 ? '' : 's'}`}
+                            </button>
+                          )}
+                        </div>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          onSaveAsNote(
-                            `AI ${msg.mode?.replace('_', ' ') ?? 'Insight'}`,
-                            msg.text
-                          )
-                        }
-                        className="inline-flex items-center gap-1 text-xs font-medium text-[#6443F0] dark:text-[#9B85FF] hover:underline"
-                      >
-                        <BookmarkPlus className="w-3.5 h-3.5" />
-                        Save as Note
-                      </button>
-                    </div>
-                  ) : null}
-                </div>
-              ))
+                    ) : null}
+
+                    {/* Actionable Action Plan -> Project Card */}
+                    {msg.role === 'assistant' &&
+                    msg.structured?.kind === 'action_plan' &&
+                    planDraft ? (
+                      <div className="rounded-lg border border-[#E4E6EC] dark:border-[#252830] bg-white dark:bg-[#15171C] p-3.5 space-y-3">
+                        <div className="flex items-center gap-1.5 text-xs font-semibold text-[#111318] dark:text-[#F4F5F8]">
+                          <FolderKanban className="w-3.5 h-3.5 text-[#5B9BF8]" />
+                          Turn Plan into Project
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                          <input
+                            type="text"
+                            value={planDraft.title}
+                            disabled={msg.applied}
+                            onChange={(e) =>
+                              setPlanDrafts((prev) => ({
+                                ...prev,
+                                [msg.id]: { ...planDraft, title: e.target.value },
+                              }))
+                            }
+                            aria-label="Project title"
+                            className="sm:col-span-2 px-2.5 py-1.5 text-xs rounded-lg border border-[#E4E6EC] dark:border-[#252830] bg-[#F7F7F9] dark:bg-[#0E0F12] text-[#111318] dark:text-[#F4F5F8]"
+                          />
+                          <select
+                            value={planDraft.priority}
+                            disabled={msg.applied}
+                            onChange={(e) =>
+                              setPlanDrafts((prev) => ({
+                                ...prev,
+                                [msg.id]: {
+                                  ...planDraft,
+                                  priority: e.target.value as ProjectPriority,
+                                },
+                              }))
+                            }
+                            aria-label="Project priority"
+                            className="px-2.5 py-1.5 text-xs rounded-lg border border-[#E4E6EC] dark:border-[#252830] bg-[#F7F7F9] dark:bg-[#0E0F12] text-[#111318] dark:text-[#F4F5F8]"
+                          >
+                            <option value="low">Low priority</option>
+                            <option value="medium">Medium priority</option>
+                            <option value="high">High priority</option>
+                          </select>
+                        </div>
+
+                        <div className="space-y-1.5">
+                          {msg.structured.tasks.map((task) => {
+                            const checked = planDraft.tasks.includes(task);
+                            return (
+                              <label
+                                key={task}
+                                className="flex items-start gap-2 text-xs text-[#5C6270] dark:text-[#B3BAC7] cursor-pointer"
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  disabled={msg.applied}
+                                  onChange={() => togglePlanTask(msg.id, task)}
+                                  className="mt-0.5 rounded accent-[#7C5CFF]"
+                                />
+                                <span
+                                  className={
+                                    checked ? 'text-[#111318] dark:text-[#F4F5F8]' : 'line-through'
+                                  }
+                                >
+                                  {task}
+                                </span>
+                              </label>
+                            );
+                          })}
+                        </div>
+
+                        <div className="flex items-center justify-between gap-2 pt-2 border-t border-[#E4E6EC] dark:border-[#252830]">
+                          <span className="text-[11px] text-[#5C6270] dark:text-[#9CA3B2] tabular-nums">
+                            {planDraft.tasks.length} task{planDraft.tasks.length === 1 ? '' : 's'}{' '}
+                            selected
+                          </span>
+                          {msg.applied ? (
+                            <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-600 dark:text-emerald-400">
+                              <Check className="w-3.5 h-3.5" />
+                              Project Created
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={applyingId === msg.id || !planDraft.title.trim()}
+                              onClick={() => handleCreateProject(msg)}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg bg-[#7C5CFF] hover:bg-[#6A49F0] text-white disabled:opacity-50 transition-colors whitespace-nowrap"
+                            >
+                              {applyingId === msg.id ? 'Creating…' : 'Create Project with Tasks'}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ) : null}
+
+                    {msg.role === 'assistant' ? (
+                      <div className="pt-3 border-t border-[#E4E6EC] dark:border-[#252830] flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2 text-xs">
+                          {(msg.referencedNoteIds ?? []).map((id) => (
+                            <button
+                              key={id}
+                              type="button"
+                              onClick={() => onOpenNoteById(id)}
+                              className="text-[#5B9BF8] hover:underline font-mono"
+                            >
+                              Note #{id}
+                            </button>
+                          ))}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onSaveAsNote(
+                              `AI ${msg.mode?.replace('_', ' ') ?? 'Insight'}`,
+                              msg.text
+                            )
+                          }
+                          className="inline-flex items-center gap-1 text-xs font-medium text-[#6443F0] dark:text-[#9B85FF] hover:underline"
+                        >
+                          <BookmarkPlus className="w-3.5 h-3.5" />
+                          Save as Note
+                        </button>
+                      </div>
+                    ) : null}
+                  </div>
+                );
+              })
             )}
 
             {loading ? (
@@ -315,3 +682,4 @@ export function AssistantView({
     </div>
   );
 }
+

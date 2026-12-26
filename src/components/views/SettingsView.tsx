@@ -1,8 +1,37 @@
 'use client';
 
-import { useState } from 'react';
-import { Download, Sun, Moon, ExternalLink } from 'lucide-react';
-import type { AiTone, PrivacyMode, ThemeMode, VaultSnapshot, ViewMode } from '@/lib/types';
+import { useState, useRef } from 'react';
+import {
+  Download,
+  Upload,
+  Sun,
+  Moon,
+  ExternalLink,
+  AlertCircle,
+  CheckCircle2,
+} from 'lucide-react';
+import type {
+  AiTone,
+  ImportSummary,
+  PrivacyMode,
+  ThemeMode,
+  VaultSnapshot,
+  ViewMode,
+} from '@/lib/types';
+
+interface BackupPreview {
+  fileName: string;
+  sizeBytes: number;
+  data: Record<string, unknown>;
+  counts: {
+    notes: number;
+    collections: number;
+    categories: number;
+    tags: number;
+    projects: number;
+    tasks: number;
+  };
+}
 
 interface SettingsViewProps {
   snapshot: VaultSnapshot;
@@ -17,9 +46,12 @@ interface SettingsViewProps {
     aiIncludeContext: boolean;
     privacyMode: PrivacyMode;
   }) => Promise<boolean>;
+  onImportBackup: (mode: 'merge' | 'replace', data: unknown) => Promise<ImportSummary | null>;
 }
 
-export function SettingsView({ snapshot, onSaveSettings }: SettingsViewProps) {
+const MAX_IMPORT_BYTES = 5 * 1024 * 1024; // 5 MB
+
+export function SettingsView({ snapshot, onSaveSettings, onImportBackup }: SettingsViewProps) {
   const [name, setName] = useState(snapshot.user.name);
   const [email, setEmail] = useState(snapshot.user.email);
   const [role, setRole] = useState(snapshot.user.role);
@@ -30,6 +62,14 @@ export function SettingsView({ snapshot, onSaveSettings }: SettingsViewProps) {
   const [aiIncludeContext, setAiIncludeContext] = useState(snapshot.user.aiIncludeContext);
   const [privacyMode, setPrivacyMode] = useState<PrivacyMode>(snapshot.user.privacyMode);
   const [saving, setSaving] = useState(false);
+
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const [importMode, setImportMode] = useState<'merge' | 'replace'>('merge');
+  const [backupPreview, setBackupPreview] = useState<BackupPreview | null>(null);
+  const [importError, setImportError] = useState<string | null>(null);
+  const [importSummary, setImportSummary] = useState<ImportSummary | null>(null);
+  const [importing, setImporting] = useState(false);
+  const [confirmReplace, setConfirmReplace] = useState(false);
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -48,6 +88,83 @@ export function SettingsView({ snapshot, onSaveSettings }: SettingsViewProps) {
     setSaving(false);
   };
 
+  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    setImportError(null);
+    setImportSummary(null);
+    setConfirmReplace(false);
+    setBackupPreview(null);
+    if (!file) return;
+
+    if (file.size > MAX_IMPORT_BYTES) {
+      setImportError('Backup file exceeds the 5 MB limit.');
+      return;
+    }
+
+    try {
+      const text = await file.text();
+      const parsed: unknown = JSON.parse(text);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        setImportError('Invalid JSON backup: expected a top-level object.');
+        return;
+      }
+
+      const obj = parsed as Record<string, unknown>;
+      const countArray = (key: string) => (Array.isArray(obj[key]) ? obj[key].length : 0);
+      const counts = {
+        notes: countArray('notes'),
+        collections: countArray('collections'),
+        categories: countArray('categories'),
+        tags: countArray('tags'),
+        projects: countArray('projects'),
+        tasks: countArray('tasks'),
+      };
+
+      const total =
+        counts.notes +
+        counts.collections +
+        counts.categories +
+        counts.tags +
+        counts.projects +
+        counts.tasks;
+      if (total === 0) {
+        setImportError(
+          'No recognizable IDEA VAULT records found (expected notes, collections, categories, tags, projects, or tasks arrays).'
+        );
+        return;
+      }
+
+      setBackupPreview({
+        fileName: file.name,
+        sizeBytes: file.size,
+        data: obj,
+        counts,
+      });
+    } catch {
+      setImportError('Could not parse JSON file. Ensure the backup file is valid JSON.');
+    }
+  };
+
+  const handleRunImport = async () => {
+    if (!backupPreview || importing) return;
+    if (importMode === 'replace' && !confirmReplace) {
+      setConfirmReplace(true);
+      return;
+    }
+
+    setImporting(true);
+    setImportError(null);
+    const summary = await onImportBackup(importMode, backupPreview.data);
+    setImporting(false);
+    setConfirmReplace(false);
+
+    if (summary) {
+      setImportSummary(summary);
+      setBackupPreview(null);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    }
+  };
+
   return (
     <div className="space-y-8 max-w-4xl">
       <div className="pb-5 border-b border-[#E4E6EC] dark:border-[#252830]">
@@ -55,7 +172,7 @@ export function SettingsView({ snapshot, onSaveSettings }: SettingsViewProps) {
           Settings
         </h1>
         <p className="text-sm text-[#5C6270] dark:text-[#9CA3B2] mt-1">
-          Manage profile details, appearance, AI behavior, privacy, and data exports.
+          Manage profile details, appearance, AI behavior, privacy, and local backup/restore.
         </p>
       </div>
 
@@ -242,6 +359,157 @@ export function SettingsView({ snapshot, onSaveSettings }: SettingsViewProps) {
         </div>
       </form>
 
+      {/* Import / Restore JSON Backup */}
+      <section className="rounded-xl border border-[#E4E6EC] dark:border-[#252830] bg-white dark:bg-[#15171C] p-6 space-y-4">
+        <div>
+          <h2 className="text-base font-semibold text-[#111318] dark:text-[#F4F5F8]">
+            Import / Restore JSON Backup
+          </h2>
+          <p className="text-xs text-[#5C6270] dark:text-[#9CA3B2] mt-1">
+            Upload a previously exported <code className="font-mono">idea-vault-export.json</code>{' '}
+            file (max 5 MB). Choose Merge to safely add records with remapped IDs, or Replace to
+            restore the entire local vault.
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-3">
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".json,application/json"
+            onChange={handleFileChange}
+            aria-label="Choose JSON backup file"
+            className="text-xs text-[#5C6270] dark:text-[#9CA3B2] file:mr-3 file:px-3.5 file:py-2 file:rounded-lg file:border file:border-[#E4E6EC] dark:file:border-[#252830] file:bg-[#F7F7F9] dark:file:bg-[#0E0F12] file:text-xs file:font-medium file:text-[#111318] dark:file:text-[#F4F5F8] hover:file:bg-[#F0F1F5] dark:hover:file:bg-[#1C1F26] file:cursor-pointer"
+          />
+
+          <div className="flex items-center gap-1 p-1 rounded-lg bg-[#F0F1F5] dark:bg-[#0E0F12] border border-[#E4E6EC] dark:border-[#252830]">
+            <button
+              type="button"
+              onClick={() => {
+                setImportMode('merge');
+                setConfirmReplace(false);
+              }}
+              className={`px-3 py-1 text-xs font-medium rounded-md transition-colors ${
+                importMode === 'merge'
+                  ? 'bg-white dark:bg-[#1C1F26] text-[#111318] dark:text-[#F4F5F8] shadow-sm'
+                  : 'text-[#5C6270] dark:text-[#9CA3B2]'
+              }`}
+            >
+              Merge with existing
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setImportMode('replace');
+                setConfirmReplace(false);
+              }}
+              className={`px-3 py-1 text-xs font-medium rounded-md transition-colors ${
+                importMode === 'replace'
+                  ? 'bg-white dark:bg-[#1C1F26] text-red-600 dark:text-red-400 shadow-sm'
+                  : 'text-[#5C6270] dark:text-[#9CA3B2]'
+              }`}
+            >
+              Replace vault
+            </button>
+          </div>
+        </div>
+
+        {importError ? (
+          <div className="flex items-start gap-2.5 rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-600 dark:text-red-400">
+            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+            <span>{importError}</span>
+          </div>
+        ) : null}
+
+        {backupPreview ? (
+          <div className="rounded-lg border border-[#E4E6EC] dark:border-[#252830] bg-[#F7F7F9] dark:bg-[#0E0F12] p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="font-medium text-[#111318] dark:text-[#F4F5F8] truncate">
+                {backupPreview.fileName}
+              </span>
+              <span className="text-[#5C6270] dark:text-[#9CA3B2] tabular-nums">
+                {(backupPreview.sizeBytes / 1024).toFixed(1)} KB
+              </span>
+            </div>
+
+            <div className="text-xs text-[#5C6270] dark:text-[#9CA3B2] tabular-nums">
+              {backupPreview.counts.notes} notes · {backupPreview.counts.collections} collections ·{' '}
+              {backupPreview.counts.categories} categories · {backupPreview.counts.tags} tags ·{' '}
+              {backupPreview.counts.projects} projects · {backupPreview.counts.tasks} tasks
+            </div>
+
+            {importMode === 'replace' && confirmReplace ? (
+              <div className="rounded-lg border border-red-500/30 bg-red-500/10 p-3 flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs text-red-600 dark:text-red-400">
+                  This will replace all current notes, collections, projects, and tasks with the
+                  uploaded backup.
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setConfirmReplace(false)}
+                    className="px-2.5 py-1.5 text-xs text-[#5C6270] dark:text-[#9CA3B2]"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={importing}
+                    onClick={handleRunImport}
+                    className="px-3 py-1.5 text-xs font-medium rounded-lg bg-red-600 hover:bg-red-700 text-white disabled:opacity-50"
+                  >
+                    {importing ? 'Restoring…' : 'Confirm Replace'}
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBackupPreview(null);
+                    setConfirmReplace(false);
+                    if (fileInputRef.current) fileInputRef.current.value = '';
+                  }}
+                  className="px-3 py-1.5 text-xs text-[#5C6270] dark:text-[#9CA3B2] hover:text-[#111318] dark:hover:text-[#F4F5F8]"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={importing}
+                  onClick={handleRunImport}
+                  className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-lg text-white disabled:opacity-50 transition-colors ${
+                    importMode === 'replace'
+                      ? 'bg-red-600 hover:bg-red-700'
+                      : 'bg-[#7C5CFF] hover:bg-[#6A49F0]'
+                  }`}
+                >
+                  <Upload className="w-3.5 h-3.5" />
+                  {importing
+                    ? 'Importing…'
+                    : importMode === 'replace'
+                      ? 'Restore & Replace Vault'
+                      : 'Import Backup'}
+                </button>
+              </div>
+            )}
+          </div>
+        ) : null}
+
+        {importSummary ? (
+          <div className="flex items-start gap-2.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 p-3 text-xs text-emerald-700 dark:text-emerald-300 tabular-nums">
+            <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+            <span>
+              {importSummary.mode === 'replace' ? 'Restored vault' : 'Merged backup'}:{' '}
+              {importSummary.notesImported} notes, {importSummary.collectionsImported} collections,{' '}
+              {importSummary.categoriesImported} categories, {importSummary.tagsImported} tags,{' '}
+              {importSummary.projectsImported} projects, {importSummary.tasksImported} tasks.
+            </span>
+          </div>
+        ) : null}
+      </section>
+
       {/* Data Export */}
       <section className="rounded-xl border border-[#E4E6EC] dark:border-[#252830] bg-white dark:bg-[#15171C] p-6 space-y-4">
         <div>
@@ -302,3 +570,4 @@ export function SettingsView({ snapshot, onSaveSettings }: SettingsViewProps) {
     </div>
   );
 }
+

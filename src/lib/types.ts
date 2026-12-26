@@ -169,3 +169,42 @@ export type AiTaskMode =
   | 'action_plan'
   | 'brainstorm'
   | 'develop_concept';
+
+export interface AiSuggestedTagsResult {
+  kind: 'suggest_tags';
+  summary: string;
+  suggestedTags: string[];
+  suggestedCategory: string | null;
+}
+
+export interface AiActionPlanResult {
+  kind: 'action_plan';
+  summary: string;
+  projectTitle: string;
+  projectDescription: string;
+  priority: ProjectPriority;
+  tasks: string[];
+}
+
+export type AiStructuredResult = AiSuggestedTagsResult | AiActionPlanResult;
+
+export type BulkNoteAction =
+  | 'archive'
+  | 'restore'
+  | 'favorite'
+  | 'unfavorite'
+  | 'add_tags'
+  | 'set_category'
+  | 'set_collection'
+  | 'delete';
+
+export interface ImportSummary {
+  mode: 'merge' | 'replace';
+  notesImported: number;
+  collectionsImported: number;
+  categoriesImported: number;
+  tagsImported: number;
+  projectsImported: number;
+  tasksImported: number;
+}
+

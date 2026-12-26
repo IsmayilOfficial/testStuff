@@ -4,9 +4,11 @@ import { buildSeedVaultState, DEFAULT_USER_ID } from './seed-data';
 import type {
   ActivityEntityType,
   ActivityEntry,
+  BulkNoteAction,
   Category,
   Collection,
   IdeaEvaluation,
+  ImportSummary,
   Note,
   NoteType,
   Project,
@@ -676,3 +678,519 @@ export function exportVaultAsMarkdown(): string {
 
   return lines.join('\n');
 }
+
+// ---------------------------------------------------------------------------
+// Bulk Operations & Backup Import / Restore
+// ---------------------------------------------------------------------------
+
+export function bulkUpdateNotes(input: {
+  noteIds: number[];
+  action: BulkNoteAction;
+  tagNames?: string[];
+  categoryId?: number | null;
+  collectionId?: number | null;
+}): { affected: number } {
+  const state = getState();
+  const idSet = new Set(input.noteIds);
+  const now = new Date().toISOString();
+  let affected = 0;
+
+  if (input.action === 'delete') {
+    const before = state.notes.length;
+    state.notes = state.notes.filter((n) => !idSet.has(n.id));
+    affected = before - state.notes.length;
+    for (const project of state.projects) {
+      if (project.sourceNoteId && idSet.has(project.sourceNoteId)) {
+        project.sourceNoteId = null;
+      }
+    }
+    if (affected > 0) {
+      logActivity(
+        state,
+        'deleted',
+        'note',
+        null,
+        `Bulk deleted ${affected} note${affected === 1 ? '' : 's'}.`
+      );
+      commit(state);
+    }
+    return { affected };
+  }
+
+  const tagIdsToAdd =
+    input.action === 'add_tags' && input.tagNames && input.tagNames.length > 0
+      ? ensureTagsByNames(state, input.tagNames)
+      : [];
+
+  const validCategoryId =
+    input.action === 'set_category' &&
+    input.categoryId &&
+    state.categories.some((c) => c.id === input.categoryId)
+      ? input.categoryId
+      : null;
+
+  const validCollectionId =
+    input.action === 'set_collection' &&
+    input.collectionId &&
+    state.collections.some((c) => c.id === input.collectionId)
+      ? input.collectionId
+      : null;
+
+  for (const note of state.notes) {
+    if (!idSet.has(note.id)) continue;
+
+    switch (input.action) {
+      case 'archive':
+        note.isArchived = true;
+        break;
+      case 'restore':
+        note.isArchived = false;
+        break;
+      case 'favorite':
+        note.isFavorite = true;
+        break;
+      case 'unfavorite':
+        note.isFavorite = false;
+        break;
+      case 'add_tags':
+        for (const tid of tagIdsToAdd) {
+          if (!note.tagIds.includes(tid)) note.tagIds.push(tid);
+        }
+        break;
+      case 'set_category':
+        note.categoryId = validCategoryId;
+        break;
+      case 'set_collection':
+        note.collectionId = validCollectionId;
+        break;
+    }
+
+    note.updatedAt = now;
+    affected++;
+  }
+
+  if (affected > 0) {
+    const labelMap: Record<Exclude<BulkNoteAction, 'delete'>, string> = {
+      archive: 'Archived',
+      restore: 'Restored',
+      favorite: 'Starred',
+      unfavorite: 'Unstarred',
+      add_tags: 'Tagged',
+      set_category: 'Updated category for',
+      set_collection: 'Moved collection for',
+    };
+    logActivity(
+      state,
+      'updated',
+      'note',
+      null,
+      `${labelMap[input.action]} ${affected} note${affected === 1 ? '' : 's'}.`
+    );
+    commit(state);
+  }
+
+  return { affected };
+}
+
+interface ImportPayloadData {
+  categories: Array<{
+    id: number;
+    name: string;
+    slug?: string;
+    description: string;
+    color: string;
+    createdAt?: string;
+  }>;
+  collections: Array<{
+    id: number;
+    name: string;
+    description: string;
+    color: string;
+    createdAt?: string;
+    updatedAt?: string;
+  }>;
+  tags: Array<{
+    id: number;
+    name: string;
+    slug?: string;
+    createdAt?: string;
+  }>;
+  notes: Array<{
+    id: number;
+    title: string;
+    body: string;
+    type: NoteType;
+    url?: string | null;
+    categoryId?: number | null;
+    collectionId?: number | null;
+    tagIds: number[];
+    isFavorite: boolean;
+    isArchived: boolean;
+    legacySource: boolean;
+    evaluation?: IdeaEvaluation | null;
+    linkedProjectId?: number | null;
+    createdAt?: string;
+    updatedAt?: string;
+  }>;
+  projects: Array<{
+    id: number;
+    title: string;
+    description: string;
+    status: ProjectStatus;
+    priority: ProjectPriority;
+    deadline?: string | null;
+    sourceNoteId?: number | null;
+    collectionId?: number | null;
+    createdAt?: string;
+    updatedAt?: string;
+  }>;
+  tasks: Array<{
+    id: number;
+    projectId: number;
+    parentTaskId?: number | null;
+    title: string;
+    isCompleted: boolean;
+    dueDate?: string | null;
+    sortOrder: number;
+    createdAt?: string;
+  }>;
+  user?: Partial<UserProfile>;
+}
+
+function nextMaxCounter(items: Array<{ id: number }>): number {
+  return items.reduce((max, item) => (item.id > max ? item.id : max), 0) + 1;
+}
+
+export function importVaultData(
+  mode: 'merge' | 'replace',
+  data: ImportPayloadData
+): ImportSummary {
+  const state = getState();
+  const now = new Date().toISOString();
+
+  if (mode === 'replace') {
+    const validCatIds = new Set(data.categories.map((c) => c.id));
+    const validColIds = new Set(data.collections.map((c) => c.id));
+    const validTagIds = new Set(data.tags.map((t) => t.id));
+    const validNoteIds = new Set(data.notes.map((n) => n.id));
+    const validProjIds = new Set(data.projects.map((p) => p.id));
+
+    state.categories = data.categories.map((c) => ({
+      id: c.id,
+      userId: state.user.id,
+      name: c.name,
+      slug: c.slug || slugify(c.name) || `category-${c.id}`,
+      description: c.description,
+      color: c.color,
+      createdAt: c.createdAt ?? now,
+    }));
+
+    state.collections = data.collections.map((c) => ({
+      id: c.id,
+      userId: state.user.id,
+      name: c.name,
+      description: c.description,
+      color: c.color,
+      createdAt: c.createdAt ?? now,
+      updatedAt: c.updatedAt ?? now,
+    }));
+
+    state.tags = data.tags.map((t) => ({
+      id: t.id,
+      userId: state.user.id,
+      name: t.name.toLowerCase(),
+      slug: t.slug || slugify(t.name) || `tag-${t.id}`,
+      createdAt: t.createdAt ?? now,
+    }));
+
+    state.notes = data.notes.map((n) => ({
+      id: n.id,
+      userId: state.user.id,
+      title: n.title,
+      body: n.body,
+      type: n.type,
+      url: n.url?.trim() || null,
+      categoryId: n.categoryId && validCatIds.has(n.categoryId) ? n.categoryId : null,
+      collectionId: n.collectionId && validColIds.has(n.collectionId) ? n.collectionId : null,
+      tagIds: n.tagIds.filter((tid) => validTagIds.has(tid)),
+      isFavorite: n.isFavorite,
+      isArchived: n.isArchived,
+      legacySource: n.legacySource,
+      evaluation: n.evaluation ?? null,
+      linkedProjectId:
+        n.linkedProjectId && validProjIds.has(n.linkedProjectId) ? n.linkedProjectId : null,
+      createdAt: n.createdAt ?? now,
+      updatedAt: n.updatedAt ?? now,
+    }));
+
+    state.projects = data.projects.map((p) => ({
+      id: p.id,
+      userId: state.user.id,
+      title: p.title,
+      description: p.description,
+      status: p.status,
+      priority: p.priority,
+      deadline: p.deadline ?? null,
+      sourceNoteId: p.sourceNoteId && validNoteIds.has(p.sourceNoteId) ? p.sourceNoteId : null,
+      collectionId: p.collectionId && validColIds.has(p.collectionId) ? p.collectionId : null,
+      createdAt: p.createdAt ?? now,
+      updatedAt: p.updatedAt ?? now,
+    }));
+
+    const validTaskIds = new Set(data.tasks.map((t) => t.id));
+    state.tasks = data.tasks
+      .filter((t) => validProjIds.has(t.projectId))
+      .map((t) => ({
+        id: t.id,
+        userId: state.user.id,
+        projectId: t.projectId,
+        parentTaskId: t.parentTaskId && validTaskIds.has(t.parentTaskId) ? t.parentTaskId : null,
+        title: t.title,
+        isCompleted: t.isCompleted,
+        dueDate: t.dueDate ?? null,
+        sortOrder: t.sortOrder,
+        createdAt: t.createdAt ?? now,
+      }));
+
+    if (data.user) {
+      if (data.user.name) state.user.name = data.user.name;
+      if (data.user.email) state.user.email = data.user.email;
+      if (data.user.role !== undefined) state.user.role = data.user.role;
+      if (data.user.bio !== undefined) state.user.bio = data.user.bio;
+      if (data.user.theme) state.user.theme = data.user.theme;
+      if (data.user.defaultView) state.user.defaultView = data.user.defaultView;
+      if (data.user.aiTone) state.user.aiTone = data.user.aiTone;
+      if (data.user.aiIncludeContext !== undefined)
+        state.user.aiIncludeContext = data.user.aiIncludeContext;
+      if (data.user.privacyMode) state.user.privacyMode = data.user.privacyMode;
+      state.user.updatedAt = now;
+    }
+
+    state.counters = {
+      category: nextMaxCounter(state.categories),
+      collection: nextMaxCounter(state.collections),
+      tag: nextMaxCounter(state.tags),
+      note: nextMaxCounter(state.notes),
+      project: nextMaxCounter(state.projects),
+      task: nextMaxCounter(state.tasks),
+      activity: state.counters.activity,
+    };
+
+    logActivity(
+      state,
+      'imported',
+      'export',
+      null,
+      `Restored full vault backup (${state.notes.length} notes, ${state.projects.length} projects).`
+    );
+    commit(state);
+
+    return {
+      mode: 'replace',
+      notesImported: state.notes.length,
+      collectionsImported: state.collections.length,
+      categoriesImported: state.categories.length,
+      tagsImported: state.tags.length,
+      projectsImported: state.projects.length,
+      tasksImported: state.tasks.length,
+    };
+  }
+
+  // Merge mode: remap IDs safely to avoid collisions with existing records
+  const categoryMap = new Map<number, number>();
+  const collectionMap = new Map<number, number>();
+  const tagMap = new Map<number, number>();
+  const noteMap = new Map<number, number>();
+  const projectMap = new Map<number, number>();
+  const taskMap = new Map<number, number>();
+
+  let categoriesImported = 0;
+  for (const cat of data.categories) {
+    const slug = cat.slug || slugify(cat.name) || `category-${cat.id}`;
+    const existing = state.categories.find((c) => c.slug === slug);
+    if (existing) {
+      categoryMap.set(cat.id, existing.id);
+    } else {
+      const newId = state.counters.category++;
+      state.categories.push({
+        id: newId,
+        userId: state.user.id,
+        name: cat.name,
+        slug,
+        description: cat.description,
+        color: cat.color,
+        createdAt: cat.createdAt ?? now,
+      });
+      categoryMap.set(cat.id, newId);
+      categoriesImported++;
+    }
+  }
+
+  let collectionsImported = 0;
+  for (const col of data.collections) {
+    const existing = state.collections.find(
+      (c) => c.name.toLowerCase() === col.name.toLowerCase()
+    );
+    if (existing) {
+      collectionMap.set(col.id, existing.id);
+    } else {
+      const newId = state.counters.collection++;
+      state.collections.push({
+        id: newId,
+        userId: state.user.id,
+        name: col.name,
+        description: col.description,
+        color: col.color,
+        createdAt: col.createdAt ?? now,
+        updatedAt: col.updatedAt ?? now,
+      });
+      collectionMap.set(col.id, newId);
+      collectionsImported++;
+    }
+  }
+
+  let tagsImported = 0;
+  for (const tag of data.tags) {
+    const slug = tag.slug || slugify(tag.name) || `tag-${tag.id}`;
+    const existing = state.tags.find((t) => t.slug === slug);
+    if (existing) {
+      tagMap.set(tag.id, existing.id);
+    } else {
+      const newId = state.counters.tag++;
+      state.tags.push({
+        id: newId,
+        userId: state.user.id,
+        name: tag.name.toLowerCase(),
+        slug,
+        createdAt: tag.createdAt ?? now,
+      });
+      tagMap.set(tag.id, newId);
+      tagsImported++;
+    }
+  }
+
+  let notesImported = 0;
+  for (const note of data.notes) {
+    const duplicate = state.notes.find(
+      (n) => n.title.toLowerCase() === note.title.toLowerCase() && n.body === note.body
+    );
+    if (duplicate) {
+      noteMap.set(note.id, duplicate.id);
+      continue;
+    }
+    const newId = state.counters.note++;
+    state.notes.push({
+      id: newId,
+      userId: state.user.id,
+      title: note.title,
+      body: note.body,
+      type: note.type,
+      url: note.url?.trim() || null,
+      categoryId: note.categoryId ? categoryMap.get(note.categoryId) ?? null : null,
+      collectionId: note.collectionId ? collectionMap.get(note.collectionId) ?? null : null,
+      tagIds: Array.from(
+        new Set(note.tagIds.map((tid) => tagMap.get(tid)).filter((v): v is number => v !== undefined))
+      ),
+      isFavorite: note.isFavorite,
+      isArchived: note.isArchived,
+      legacySource: note.legacySource,
+      evaluation: note.evaluation ?? null,
+      linkedProjectId: null,
+      createdAt: note.createdAt ?? now,
+      updatedAt: note.updatedAt ?? now,
+    });
+    noteMap.set(note.id, newId);
+    notesImported++;
+  }
+
+  let projectsImported = 0;
+  for (const proj of data.projects) {
+    const duplicate = state.projects.find(
+      (p) => p.title.toLowerCase() === proj.title.toLowerCase()
+    );
+    if (duplicate) {
+      projectMap.set(proj.id, duplicate.id);
+      continue;
+    }
+    const newId = state.counters.project++;
+    const mappedSourceNoteId = proj.sourceNoteId ? noteMap.get(proj.sourceNoteId) ?? null : null;
+    state.projects.push({
+      id: newId,
+      userId: state.user.id,
+      title: proj.title,
+      description: proj.description,
+      status: proj.status,
+      priority: proj.priority,
+      deadline: proj.deadline ?? null,
+      sourceNoteId: mappedSourceNoteId,
+      collectionId: proj.collectionId ? collectionMap.get(proj.collectionId) ?? null : null,
+      createdAt: proj.createdAt ?? now,
+      updatedAt: proj.updatedAt ?? now,
+    });
+    if (mappedSourceNoteId) {
+      const srcNote = state.notes.find((n) => n.id === mappedSourceNoteId);
+      if (srcNote && !srcNote.linkedProjectId) srcNote.linkedProjectId = newId;
+    }
+    projectMap.set(proj.id, newId);
+    projectsImported++;
+  }
+
+  let tasksImported = 0;
+  for (const task of data.tasks) {
+    const mappedProjectId = projectMap.get(task.projectId);
+    if (!mappedProjectId) continue;
+    const duplicate = state.tasks.find(
+      (t) =>
+        t.projectId === mappedProjectId &&
+        t.title.toLowerCase() === task.title.toLowerCase()
+    );
+    if (duplicate) {
+      taskMap.set(task.id, duplicate.id);
+      continue;
+    }
+    const newId = state.counters.task++;
+    state.tasks.push({
+      id: newId,
+      userId: state.user.id,
+      projectId: mappedProjectId,
+      parentTaskId: null,
+      title: task.title,
+      isCompleted: task.isCompleted,
+      dueDate: task.dueDate ?? null,
+      sortOrder: task.sortOrder,
+      createdAt: task.createdAt ?? now,
+    });
+    taskMap.set(task.id, newId);
+    tasksImported++;
+  }
+
+  // Second pass to link imported subtask parentTaskIds
+  for (const task of data.tasks) {
+    if (!task.parentTaskId) continue;
+    const mappedId = taskMap.get(task.id);
+    const mappedParentId = taskMap.get(task.parentTaskId);
+    if (!mappedId || !mappedParentId || mappedId === mappedParentId) continue;
+    const target = state.tasks.find((t) => t.id === mappedId);
+    if (target) target.parentTaskId = mappedParentId;
+  }
+
+  logActivity(
+    state,
+    'imported',
+    'export',
+    null,
+    `Merged backup (${notesImported} new notes, ${projectsImported} new projects, ${tasksImported} new tasks).`
+  );
+  commit(state);
+
+  return {
+    mode: 'merge',
+    notesImported,
+    collectionsImported,
+    categoriesImported,
+    tagsImported,
+    projectsImported,
+    tasksImported,
+  };
+}
+

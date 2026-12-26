@@ -46,6 +46,7 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({
       text: result.text,
       referencedNoteIds: result.referencedNoteIds,
+      structured: result.structured,
       snapshot: getVaultSnapshot(),
     });
   } catch {
